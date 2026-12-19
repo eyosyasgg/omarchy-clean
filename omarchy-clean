@@ -1,0 +1,659 @@
+#!/usr/bin/python3 -I
+"""Interactive cleanup for Omarchy. Scanning never invokes sudo."""
+import argparse
+import curses
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import textwrap
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+HOME = Path.home().resolve()
+CACHE = HOME / ".cache"
+CONFIG = HOME / ".config"
+PAC = Path("/var/cache/pacman/pkg")
+CORES = Path("/var/lib/systemd/coredump")
+DBLOCK = Path("/var/lib/pacman/db.lck")
+MIB = 1024**2
+DAY = 86400
+
+
+def size(n):
+    if n is None:
+        return "preview"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+
+
+def clean_text(value):
+    return "".join(c if c.isprintable() else "?" for c in str(value))
+
+
+def short(path):
+    return clean_text("~/" + str(path.relative_to(HOME)) if path.is_relative_to(HOME) else path)
+
+
+def children(parent):
+    try:
+        if parent.resolve() == parent:
+            return sorted(parent.iterdir())
+    except (OSError, RuntimeError):
+        pass
+    return []
+
+
+def version(value):
+    return tuple(map(int, value.split(".")))
+
+
+def mounts():
+    # Include bind mounts, which os.path.ismount alone cannot reliably see.
+    result = set()
+    for line in Path("/proc/self/mountinfo").read_text(errors="replace").splitlines():
+        raw = line.split()[4]
+        result.add(Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), raw)))
+    return result
+
+
+def processes():
+    """Look for active apps and open paths, without reading command lines."""
+    names, opened = set(), set()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid() or proc.name == str(os.getpid()):
+                continue
+            names.add((proc / "comm").read_text(errors="replace").strip().lower())
+            for link in [proc / "exe", proc / "cwd", *(proc / "fd").iterdir()]:
+                try:
+                    target = os.readlink(link)
+                    if target.startswith(str(HOME) + "/"):
+                        opened.add(target)
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return names, opened
+
+
+def inspect_path(path, protected):
+    """Measure without following links. Reject mounted trees and nested projects."""
+    if not path.is_relative_to(HOME) or path == HOME or path.resolve() != path:
+        raise ValueError("outside home or symlink")
+    if any(m.is_relative_to(path) for m in protected):
+        raise ValueError("contains a mount")
+    info = path.lstat()
+    if info.st_uid != os.getuid() or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError("unexpected type or owner")
+    total, count, latest = 0, 0, info.st_ctime_ns
+    stack = [path] if stat.S_ISDIR(info.st_mode) else []
+    if not stack:
+        total = info.st_blocks * 512
+    while stack:
+        with os.scandir(stack.pop()) as entries:
+            for entry in entries:
+                s = entry.stat(follow_symlinks=False)
+                # uv puts an empty .git sentinel in its sdist cache.
+                if entry.name == ".git" and not (path == CACHE / "uv"
+                         and stat.S_ISREG(s.st_mode) and s.st_size == 0):
+                    raise ValueError("contains a Git checkout")
+                if s.st_dev != info.st_dev or stat.S_ISSOCK(s.st_mode):
+                    raise ValueError("mounted or active files")
+                if stat.S_ISDIR(s.st_mode):
+                    if s.st_ino == 256:
+                        raise ValueError("nested subvolume")
+                    stack.append(entry.path)
+                latest = max(latest, s.st_ctime_ns)
+                total += s.st_blocks * 512
+                count += 1
+    return (info.st_dev, info.st_ino, total, count, latest)
+
+
+@dataclass
+class Item:
+    key: str
+    title: str
+    note: str
+    paths: tuple = ()
+    amount: int | None = 0
+    blocked: str = ""
+    warning: bool = False
+    command: tuple = ()
+    stamps: tuple = ()
+
+    @property
+    def enabled(self):
+        return not self.blocked and self.amount != 0
+
+    @property
+    def tag(self):
+        return "sudo" if self.command[:1] == ("sudo",) else "review" if self.warning else "cache"
+
+
+def query(*args):
+    return subprocess.run(args, cwd=HOME, capture_output=True, check=True, timeout=12,
+                          env={**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0"}).stdout
+
+
+def yay_files():
+    # Leave PKGBUILDs, Git history, working changes, sources and custom files alone.
+    for repo in children(CACHE / "yay"):
+        if repo.is_symlink() or not (repo / ".git").is_dir() or (repo / ".git").is_symlink():
+            continue
+        if not (repo / "PKGBUILD").is_file():
+            continue
+        raw = query("/usr/bin/git", "-C", str(repo), "-c", "core.fsmonitor=false",
+                    "ls-files", "--others", "-z", "--", ".")
+        for name in raw.split(b"\0"):
+            if not name or b"/" in name:
+                continue
+            p = repo / os.fsdecode(name)
+            if p.is_file() and not p.is_symlink() and re.search(
+                    r"\.pkg\.tar(?:\.(?:zst|xz|gz|bz2|lz4))?(?:\.sig)?$", p.name):
+                yield p
+
+
+def old_daemons():
+    for profile in children(HOME):
+        if not re.fullmatch(r"\.codex(?:-[\w.-]+)?", profile.name) or profile.is_symlink():
+            continue
+        base = profile / "packages/app-server-daemon"
+        current = (base / "current").resolve()
+        pattern = r"(\d+\.\d+\.\d+)(-[-\w]+)"
+        active = re.fullmatch(pattern, current.name)
+        if not active or current.parent != base / "releases" or not (current / "bin/codex").is_file():
+            continue
+        for d in children(base / "releases"):
+            match = re.fullmatch(pattern, d.name)
+            if (match and match[2] == active[2] and version(match[1]) < version(active[1])
+                    and not d.is_symlink() and (d / "bin/codex").is_file()):
+                yield d
+
+
+def components(apps):
+    for app in apps:
+        for f in children(CONFIG / app / "component_crx_cache"):
+            if (re.fullmatch("[0-9a-f]{64}", f.name) and not f.is_symlink() and f.is_file()
+                    and f.stat().st_mtime < time.time() - 3600):
+                with f.open("rb") as stream:
+                    if stream.read(4) == b"Cr24":
+                        yield f
+
+
+def workspace_packages():
+    # Only downloaded package files under dated scratch directories, never outputs.
+    for day in children(HOME / "Documents/Codex"):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.name):
+            continue
+        for task in children(day):
+            for f in children(task / "work/packages"):
+                if (f.name.endswith(".pkg.tar.zst") and not f.is_symlink() and f.is_file()
+                        and f.stat().st_mtime < time.time() - 7 * DAY):
+                    yield f
+
+
+def workspace_caches():
+    # Exact scratch layouts from past browser and virtual-machine tests.
+    for day in children(HOME / "Documents/Codex"):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.name):
+            continue
+        for task in children(day):
+            work = task / "work"
+            for profile in ("chromium-test/profile", "public-chromium/atlas-chromium-profile",
+                            "public-chromium/lens-chromium-profile"):
+                for name in ("Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"):
+                    path = work / profile / "Default" / name
+                    if path.is_dir() and path.resolve() == path:
+                        yield path
+            for name, marker in (("runtime", "usr/bin/qemu-system-x86_64"),
+                                 ("samba-runtime", "usr/lib/samba")):
+                folder = work / name
+                if ((folder / marker).exists() and folder.resolve() == folder and
+                        [p.name for p in children(folder)] == ["usr"]):
+                    yield folder
+
+
+def user_items(names, opened, protected):
+    items = []
+
+    def add(key, title, note, sources, apps="", warning=False):
+        item = Item(key, title, note, warning=warning)
+        items.append(item)
+        try:
+            paths = tuple(p for p in sources if p.exists() or p.is_symlink())
+            item.paths = paths
+            stamps = tuple(inspect_path(p, protected) for p in paths)
+            item.stamps = stamps
+            item.amount = sum(s[2] for s in stamps)
+            active = set(apps.split()) & names
+            if item.amount and active:
+                item.blocked = "Close " + ", ".join(sorted(active)) + " and rescan"
+            elif item.amount and any(str(p) == f or f.startswith(str(p) + "/")
+                                     for p in paths for f in opened):
+                item.blocked = "Files in use. Close the app and rescan"
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            item.blocked = "Skipped · " + clean_text(exc)
+
+    add("yay", "Yay built packages", "Untracked package archives only. Keeps build recipes, sources and Git changes.",
+        yay_files(), "yay paru makepkg pacman")
+    add("runtime", "Codex runtime download", "The bundled Python, Node and document tools may need to download again.",
+        [CACHE / "codex-runtimes/codex-primary-runtime"], warning=True)
+    if str(CACHE / "codex-runtimes/.locks/codex-primary-runtime") in opened:
+        items[-1].blocked = "Runtime installation in progress"
+    add("daemon", "Codex older daemons", "Only older versions for the same platform. Keeps the current release.",
+        old_daemons(), warning=True)
+    add("scratch", "Codex workspace downloads", "Only .pkg.tar.zst files over 7 days old in dated work/packages folders. Keeps projects and outputs.",
+        workspace_packages(), warning=True)
+    add("work-cache", "Codex test caches and runtimes", "Only known test browser caches and extracted QEMU/Samba runtimes in dated scratch folders. Press i to inspect.",
+        workspace_caches(), warning=True)
+    if any(s[-1] > (time.time()-7*DAY)*1e9 for s in items[-1].stamps):
+        items[-1].blocked = "Scratch files changed within the last 7 days"
+    profiles = [p.name for p in children(CONFIG) if re.fullmatch(r"Codex|codex-[\w.-]+", p.name)
+                and p.name != "codex-runtimes" and not p.is_symlink()
+                and (p / "Local State").is_file()]
+    for app in profiles:
+        add("profile-" + app, app + " web cache", "Only the app cache in ~/.cache. Keeps sign-ins, chats and settings.",
+            [CACHE / app])
+        lock = CONFIG / app / "SingletonLock"
+        if lock.is_symlink() and items[-1].amount:
+            try:
+                pid = os.readlink(lock).rsplit("-", 1)[-1]
+                if pid.isdigit() and (Path("/proc") / pid).exists():
+                    items[-1].blocked = "Close this Codex profile and rescan"
+            except OSError:
+                items[-1].blocked = "Profile changed. Rescan"
+    add("codex-crx", "Codex component downloads", "Cached CRX packages over one hour old. Keeps installed components.",
+        components(profiles))
+    add("chrome-crx", "Chrome component downloads", "Cached CRX packages over one hour old. Keeps browser profiles.",
+        components(["google-chrome", "chromium"]))
+    for key, title, paths, apps, note in [
+        ("spotify", "Spotify streaming cache", ["spotify/Data", "spotify/Browser/Cache"], "spotify", "Streamed audio and browser cache may download again."),
+        ("chrome", "Google Chrome web cache", ["google-chrome"], "chrome", "Keeps bookmarks, history, passwords and site data."),
+        ("chromium", "Chromium web cache", ["chromium"], "chromium", "Keeps the entire browser profile in ~/.config."),
+        ("thumbs", "Image thumbnails", ["thumbnails"], "", "File previews regenerate when viewed."),
+        ("omarchy", "Omarchy image previews", ["omarchy/image-selector"], "", "Only cached image selector previews."),
+        ("mesa", "Mesa shader cache", ["mesa_shader_cache", "mesa_shader_cache_db"], "", "Close games first. Shaders will compile again."),
+        ("gl", "NVIDIA shader cache", ["nvidia/GLCache"], "", "Close games first. Shaders will compile again."),
+        ("wine", "Winetricks downloads", ["winetricks"], "winetricks", "Keeps game prefixes and saves."),
+        ("cpp", "VS Code C++ cache", ["vscode-cpptools"], "code cpptools", "C++ indexing may run again."),
+        ("go", "Go build cache", ["go-build"], "go", "Go will rebuild compiled dependencies."),
+        ("uv", "uv Python cache", ["uv"], "uv uvx", "Python packages may need to download again."),
+        ("mise", "mise cache", ["mise"], "mise", "Keeps installed tool versions."),
+    ]:
+        targets = [CACHE / name for name in paths]
+        add(key, title, note, targets, apps)
+
+    add("vscode", "VS Code cached downloads", "Only cached code and extension installers. Keeps workspace data.",
+        [CONFIG / "Code" / name for name in ("Cache", "CachedData", "CachedExtensionVSIXs")], "code")
+    add("npm", "npm package cache", "Only npm's default download cache. Keeps installed modules.",
+        [HOME / ".npm/_cacache"], "npm")
+    add("cargo", "Cargo registry", "Registry archives, indexes and extracted crates. Offline builds may fail.",
+        [HOME / ".cargo/registry"], "cargo rustc", True)
+    for arch in children(CACHE / "copilot/pkg"):
+        if not re.fullmatch(r"linux-[\w-]+", arch.name):
+            continue
+        releases = sorted((p for p in children(arch) if re.fullmatch(r"\d+\.\d+\.\d+", p.name)
+                           and p.is_dir() and not p.is_symlink()), key=lambda p: version(p.name))
+        add("copilot-" + arch.name, "Copilot older downloads", "Keeps the highest cached version for " + arch.name + ".",
+            releases[:-1], "copilot")
+    nvidia = Path("/proc/driver/nvidia/version")
+    try:
+        running = re.search(r"\b\d{3}\.\d+\.\d+\b", nvidia.read_text().splitlines()[0])
+    except (OSError, IndexError):
+        running = None
+    for folder in children(CACHE / "nvidia-rollback"):
+        match = re.fullmatch(r"(?:recovery-)?(\d{3}\.\d+\.\d+)", folder.name)
+        if match and folder.is_dir() and not folder.is_symlink():
+            add("rollback-" + folder.name, "NVIDIA rollback " + folder.name,
+                "Removes this offline recovery copy permanently. Running driver " +
+                (running[0] if running else "unknown") + ".", [folder], "pacman dkms yay", True)
+            if not running or version(match[1]) >= version(running[0]):
+                items[-1].blocked = "Cannot verify this is older than the running driver"
+    if not any(row.key.startswith("rollback-") for row in items):
+        items.append(Item("rollback", "NVIDIA rollback backups",
+                          "Only backup folders older than the running NVIDIA driver are eligible.", warning=True))
+    add("trash", "Empty desktop Trash", "Permanently deletes trashed files and their restore information.",
+        [HOME / ".local/share/Trash/files", HOME / ".local/share/Trash/info"], warning=True)
+    if Path("/usr/bin/mise").is_file() and (HOME / ".local/share/mise/installs").is_dir():
+        items.append(Item("prune", "mise unused tool versions", "Separate preview and confirmation. May affect projects mise has not seen.",
+                          amount=None, warning=True, command=("/usr/bin/mise", "prune", "--tools")))
+    return items
+
+
+def system_items():
+    for keep in ("1", "0"):
+        title = "Pacman · keep newest per package" if keep == "1" else "Pacman · all package downloads"
+        item = Item("pac" + keep, title, "Offline reinstalls may need a download. Installed programs are unchanged.",
+                    warning=True, command=("sudo", "/usr/bin/paccache", "-r", "-c", str(PAC), "-k", keep))
+        try:
+            raw = query("/usr/bin/paccache", "-d", "-vv", "-z", "--nocolor", "-c", str(PAC), "-k", keep)
+            paths = [Path(os.fsdecode(p)) for p in raw.partition(b"\n")[2].split(b"\0")[:-1]]
+            if any(p.parent != PAC or p.is_symlink() or not p.is_file() for p in paths):
+                raise ValueError("unexpected Pacman paths")
+            item.paths = tuple(paths)
+            item.amount = sum(p.stat().st_size for p in paths)
+            if DBLOCK.exists():
+                item.blocked = "Pacman is busy"
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            item.blocked = clean_text(exc)
+        yield item
+
+    dumps = Item("cores", "Archived crash dumps", "Only systemd core.*.zst dumps over an hour old. Removes debugging evidence.",
+                 warning=True, command=("sudo", "/usr/bin/find", str(CORES), "-maxdepth", "1", "-type", "f",
+                                        "-name", "core.*.zst", "-mmin", "+60", "-delete"))
+    try:
+        dumps.paths = tuple(sorted(p for p in CORES.glob("core.*.zst")
+                                   if not p.is_symlink() and p.is_file() and p.stat().st_mtime < time.time()-3660))
+        dumps.amount = sum(p.stat().st_blocks * 512 for p in dumps.paths)
+    except OSError as exc:
+        dumps.blocked = clean_text(exc)
+    yield dumps
+    journal = Item("journal", "Archived journal above 100 MiB",
+                   "Vacuum archived logs to 100 MiB. Active journals stay. Size is an upper estimate.",
+                   warning=True, command=("sudo", "/usr/bin/journalctl", "--vacuum-size=100M"))
+    try:
+        report = query("/usr/bin/journalctl", "--disk-usage").decode()
+        found = re.search(r"([\d.]+)([KMGT]?)\s*(?:B|in the file)", report)
+        if found:
+            journal.amount = max(0, int(float(found[1]) * 1024**(" KMGT".index(found[2]))) - 100*MIB)
+        else:
+            journal.blocked = "Cannot read journal size"
+    except (OSError, subprocess.SubprocessError) as exc:
+        journal.blocked = clean_text(exc)
+    yield journal
+
+
+def scan():
+    rows = user_items(*processes(), mounts()) + list(system_items())
+    return sorted(rows, key=lambda row: (not row.enabled, row.amount is None, -(row.amount or 0), row.title))
+
+
+def erase(path, stamp):
+    # Open every parent without following symbolic links. rmtree also uses
+    # descriptor-relative operations on Linux and unlinks nested links in place.
+    if not path.is_relative_to(HOME) or path == HOME or not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("unsafe path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    parent = os.open(HOME, flags)
+    try:
+        for part in path.relative_to(HOME).parts[:-1]:
+            if part in (".", ".."):
+                raise ValueError("unsafe parent")
+            fd = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = fd
+        s = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (s.st_dev, s.st_ino) != stamp[:2]:
+            raise ValueError("target changed")
+        if stat.S_ISDIR(s.st_mode):
+            shutil.rmtree(path.name, dir_fd=parent)
+        elif stat.S_ISREG(s.st_mode):
+            os.unlink(path.name, dir_fd=parent)
+        else:
+            raise ValueError("unexpected file type")
+    finally:
+        os.close(parent)
+
+
+def apply(chosen):
+    before = shutil.disk_usage("/").free
+    print("Rechecking selection…", flush=True)
+    fresh = {row.key: row for row in scan()}
+    failed = False
+    for row in sorted(chosen, key=lambda r: bool(r.command)):
+        print("  " + clean_text(row.title), flush=True)
+        try:
+            now = fresh.get(row.key)
+            if not row.enabled or not now or not now.enabled or row != now:
+                raise ValueError("changed or in use since preview, rescan first")
+            if row.key in ("pac0", "pac1", "yay") and DBLOCK.exists():
+                raise ValueError("Pacman is busy")
+            if row.key == "prune":
+                subprocess.run([*row.command, "--dry-run"], cwd=HOME, check=True)
+                if input("  Run mise prune for the previewed tools? [y/N] ").strip().lower() != "y":
+                    print("    Skipped")
+                    continue
+                subprocess.run([*row.command, "-y"], cwd=HOME, check=True)
+            elif row.command:
+                # Authentication can take time. Verify the package lock and
+                # candidates again after the prompt, not just on menu entry.
+                subprocess.run(["/usr/bin/sudo", "-v"], cwd=HOME, check=True)
+                verified = next((s for s in system_items() if s.key == row.key), None)
+                if verified != row:
+                    raise ValueError("system targets changed, rescan first")
+                subprocess.run(["/usr/bin/sudo", "--", *row.command[1:]], cwd=HOME, check=True)
+            else:
+                protected = mounts()
+                for path, stamp in zip(row.paths, row.stamps, strict=True):
+                    if inspect_path(path, protected) != stamp:
+                        raise ValueError("files changed, rescan first")
+                    erase(path, stamp)
+            print("    Done")
+        except (ValueError, OSError, subprocess.CalledProcessError, EOFError) as exc:
+            failed = True
+            print("    Skipped or incomplete · " + clean_text(exc))
+    after = shutil.disk_usage("/").free
+    print(f"Root free space   {size(before)} → {size(after)}   (net {size(after - before)})")
+    print("Btrfs snapshots, compression and other activity can affect the change.")
+    return int(failed)
+
+
+def summary(rows):
+    total = sum(r.amount or 0 for r in rows)
+    return f"{len(rows)} selected   ~{size(total)}" + (" + preview" if any(r.amount is None for r in rows) else "")
+
+
+def detail(row):
+    lines = [row.title, row.note]
+    if row.blocked:
+        lines.append(row.blocked)
+    if row.command:
+        lines.append(" ".join(row.command))
+    lines.extend(short(p) for p in row.paths)
+    return lines
+
+
+def list_rows(rows, show_all):
+    print(f"Omarchy Clean     {size(shutil.disk_usage('/').free)} free on /     Read-only scan")
+    for row in rows:
+        if row.amount == 0 and not show_all and not row.blocked:
+            continue
+        print(f"{size(row.amount):>11}   {row.title}   [{row.tag}]")
+        if row.blocked:
+            print("              " + row.blocked)
+        elif show_all:
+            print("              " + row.note)
+    print("Estimates can overlap. Run omarchy-clean in a terminal to choose items.")
+
+
+def menu(win, rows, show_all, dry):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    curses.set_escdelay(35)
+    accent = good = warn = curses.A_BOLD
+    if curses.has_colors():
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            for index, color in enumerate([curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW], 1):
+                curses.init_pair(index, color, -1)
+            accent, good, warn = (curses.color_pair(n) | curses.A_BOLD for n in range(1, 4))
+        except curses.error:
+            pass
+    selected = set()
+    index = top = offset = 0
+    state, notice = "pick", ""
+    while True:
+        win.erase()
+        h, w = win.getmaxyx()
+
+        def put(y, text, attr=0):
+            try:
+                win.addnstr(y, 1, clean_text(text), max(0, w-2), attr)
+            except curses.error:
+                pass
+
+        if h < 14 or w < 52:
+            put(0, "Resize to at least 52 x 14, or press q.")
+            if win.getch() in (ord("q"), 27):
+                return []
+            continue
+        visible = [r for r in rows if show_all or r.amount != 0 or r.blocked]
+        picked = [r for r in rows if r.key in selected]
+        index = max(0, min(index, len(visible)-1))
+        current = visible[index] if visible else None
+        disk = shutil.disk_usage("/")
+        title = "OMARCHY CLEAN" + ("  /  DRY RUN" if dry else "")
+        put(0, title.ljust(w-24) + f"{size(disk.free):>12} free on /", accent)
+        put(1, summary(picked), good if selected else curses.A_DIM)
+        if state != "pick":
+            lines = []
+            if state == "info":
+                lines = detail(current)
+            else:
+                for row in picked:
+                    lines.extend([f"{size(row.amount)}   {row.title}   [{row.tag}]", row.note, ""])
+                lines.append("Estimates may differ from actual space recovered on Btrfs.")
+            wrapped = [line for t in lines for line in (textwrap.wrap(t, w-4) or [""])]
+            page = h-7
+            offset = min(max(0, offset), max(0, len(wrapped)-page))
+            put(3, ("TARGETS" if state == "info" else "REVIEW SELECTION") +
+                f"   {offset+1}–{min(offset+page,len(wrapped))} of {len(wrapped)}", accent)
+            for i, line in enumerate(wrapped[offset:offset+page]):
+                put(4+i, line)
+            put(h-3, "↑↓ scroll    PgUp/PgDn    Esc back    q cancel", curses.A_DIM)
+            if state == "review":
+                if dry:
+                    put(h-1, "Enter  Print preview and exit without changes", good)
+                elif offset+page < len(wrapped):
+                    put(h-1, "Scroll to the bottom to confirm this selection.", warn)
+                else:
+                    put(h-1, "Delete selected items?  y confirm   n go back", warn)
+            key = win.getch()
+            if key == ord("q"):
+                return []
+            if key in (27, ord("n"), curses.KEY_BACKSPACE, ord("i")):
+                state, offset = "pick", 0
+            elif key in (curses.KEY_DOWN, ord("j")):
+                offset += 1
+            elif key in (curses.KEY_UP, ord("k")):
+                offset -= 1
+            elif key in (curses.KEY_NPAGE, ord(" ")):
+                offset += page
+            elif key == curses.KEY_PPAGE:
+                offset -= page
+            elif key in (curses.KEY_END, ord("G")):
+                offset = len(wrapped)
+            elif key in (curses.KEY_HOME, ord("g")):
+                offset = 0
+            elif state == "review" and ((dry and key in (10, 13, curses.KEY_ENTER)) or
+                                        (not dry and key == ord("y") and offset+page >= len(wrapped))):
+                return picked
+            continue
+
+        page = h-10
+        top = max(0, min(top, index))
+        top = max(top, index-page+1)
+        put(3, f"   {'ITEM':<{w-31}}  {'STATUS':<10}{'ESTIMATE':>12}", curses.A_DIM)
+        if not current:
+            put(4, "No cleanup targets found. Press a to show empty items.")
+        for i, row in enumerate(visible[top:top+page], top):
+            marked = row.key in selected
+            mark = "[x]" if marked else "[ ]" if row.enabled else " - "
+            tag = "locked" if row.blocked else "empty" if not row.enabled else row.tag
+            length = w-31
+            name = row.title if len(row.title) <= length else row.title[:length-1]+"…"
+            line = f"{mark} {name:<{length}} {tag:<10}{size(row.amount):>12} "
+            attr = good if marked else curses.A_DIM if not row.enabled else warn if row.warning else 0
+            put(4+i-top, line, (curses.A_REVERSE | curses.A_BOLD) if i == index else attr)
+        if current:
+            msg = notice or current.blocked or current.note
+            for n, part in enumerate(textwrap.wrap(msg, w-3)[:2]):
+                put(h-6+n, part, warn if current.blocked or current.warning or notice else accent)
+        put(h-3, f"{index+1 if current else 0}/{len(visible)}  i details  a {'hide' if show_all else 'show'} empty  r rescan  q quit", curses.A_DIM)
+        put(h-1, "↑↓ move   Space toggle   Enter review   Esc cancel", accent)
+        key = win.getch()
+        notice = ""
+        if key in (ord("q"), 27):
+            return []
+        if key in (curses.KEY_DOWN, ord("j")):
+            index += 1
+        elif key in (curses.KEY_UP, ord("k")):
+            index -= 1
+        elif key == curses.KEY_NPAGE:
+            index += page
+        elif key == curses.KEY_PPAGE:
+            index -= page
+        elif key in (curses.KEY_HOME, ord("g")):
+            index = 0
+        elif key in (curses.KEY_END, ord("G")):
+            index = len(visible)-1
+        elif key == ord("a"):
+            show_all = not show_all
+        elif key == ord("r"):
+            put(1, "Rescanning… selections will reset.".ljust(w-2), accent)
+            win.refresh()
+            rows, index, top = scan(), 0, 0
+            selected.clear()
+        elif key == ord("i") and current:
+            state, offset = "info", 0
+        elif key in (10, 13, curses.KEY_ENTER):
+            if selected:
+                state, offset = "review", 0
+            else:
+                notice = "Use Space to check at least one item."
+        elif key == ord(" ") and current:
+            if current.key in selected:
+                selected.remove(current.key)
+            elif current.enabled:
+                if current.key in ("pac0", "pac1"):
+                    selected.difference_update({"pac0", "pac1"})
+                selected.add(current.key)
+            else:
+                notice = current.blocked or "Nothing to clear here."
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Choose Omarchy cleanup targets. Nothing is checked by default.")
+    parser.add_argument("-l", "--list", action="store_true", help="print sizes and exit without changes")
+    parser.add_argument("-a", "--all", action="store_true", help="show empty items too, without selecting them")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="preview an interactive selection without deleting anything")
+    args = parser.parse_args()
+    if os.geteuid() == 0:
+        parser.error("Run as your own user. Only selected system actions request sudo.")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and os.getenv("TERM", "dumb") != "dumb"
+    if interactive and not args.list:
+        print("Scanning Omarchy caches…", flush=True)
+    rows = scan()
+    if args.list or not interactive:
+        list_rows(rows, args.all)
+        return 0
+    picked = curses.wrapper(menu, rows, args.all, args.dry_run)
+    if not picked:
+        print("Cancelled. Nothing changed.")
+        return 0
+    if args.dry_run:
+        print("Dry run · " + summary(picked))
+        for row in picked:
+            print("\n".join(detail(row)))
+        print("Nothing changed.")
+        return 0
+    return apply(picked)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nStopped. Any completed actions stay in effect.")
+        sys.exit(130)
+    except (OSError, curses.error) as exc:
+        sys.exit(clean_text(exc))
